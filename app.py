@@ -208,6 +208,11 @@ def has_buy_side(u) -> bool:
     return bool(row) and db.as_bool(row["buy_side"])
 
 
+def is_admin(u) -> bool:
+    """Only admins (the Freight Desk's admin role) can change a Buy/Sell once it's saved."""
+    return bool(u) and u.get("role") == "admin"
+
+
 def buy_side_ids() -> set[int]:
     ids = {r["id"] for r in db.fetchall("SELECT id FROM users WHERE role='admin'")}
     ids |= {r["user_id"] for r in db.fetchall("SELECT user_id, buy_side FROM bs_access") if db.as_bool(r["buy_side"])}
@@ -326,6 +331,8 @@ def ensure_loaded(buy: bool):
     ss[key] = data
     ss[f"lines_src_{ss.ver}"] = lines_frame(lines, buy, keep_ids=not copy_from)
     ss[f"loaded_buy_{ss.ver}"] = buy
+    # when this version was last saved, so a save can tell if someone else changed it in between
+    ss[f"loaded_at_{ss.ver}"] = str(rec.get("updated_at")) if rec and not copy_from else None
 
 
 def go(page: str, bs_id=None, copy_from=None, new=False):
@@ -358,7 +365,17 @@ def save(u, buy: bool, vals: dict, lines: list[dict]):
     po = txt(vals.get("po"))
     if not po:
         return False, "Type the TGFC PO first. Every Buy/Sell is saved by its PO."
-    current = db.fetchone("SELECT po FROM buy_sells WHERE id=%s", (ss.bs_id,)) if ss.bs_id else None
+    current = db.fetchone("SELECT po, updated_at FROM buy_sells WHERE id=%s", (ss.bs_id,)) if ss.bs_id else None
+    if ss.bs_id:
+        # Changing a saved Buy/Sell is for admins only, checked here too and not just on screen
+        if not is_admin(u):
+            return False, ("Only admins can change a saved Buy/Sell. Ask an admin to make the change, "
+                           "or use Start a copy for a new one.")
+        if not current:
+            return False, "This Buy/Sell isn't saved any more (someone may have deleted it). Nothing was changed."
+        if str(current["updated_at"]) != ss.get(f"loaded_at_{ss.ver}"):
+            return False, (f"Someone else saved changes to PO {current['po']} after you opened it, so nothing was "
+                           "changed. Open it again from Look up to see their changes, then make yours.")
     # "TBD" gets its own numbered draft PO, unless this Buy/Sell is already saved under exactly that PO
     use_draft = is_placeholder_po(po) and not (current and current["po"] == po)
     if use_draft:
@@ -392,8 +409,14 @@ def save(u, buy: bool, vals: dict, lines: list[dict]):
                                tuple(clean.values()) + (u["id"], u["id"]))
             break
         except Exception:
+            if not use_draft:
+                # Someone else took this PO between the check above and this save
+                clash = db.fetchone("SELECT * FROM buy_sells WHERE po=%s", (po,))
+                if clash and clash["id"] != ss.bs_id:
+                    return False, clash_message(po, clash, buy)
+                raise
             # Two people saving a TBD at the same moment can pick the same draft number: take the next one
-            if not use_draft or attempt == 2:
+            if attempt == 2:
                 raise
             po = clean["po"] = next_draft_po()
 
@@ -499,6 +522,12 @@ def email_text(vals: dict, lines: list[dict], t: dict, include_buy: bool) -> tup
 
 # ----------------------------------------------------------------------------- pages
 def page_entry(u, buy: bool):
+    editor(u, buy, where="entry")
+
+
+def editor(u, buy: bool, where: str = "entry"):
+    """The Buy/Sell form. where="entry" is the Buy / Sell page; where="lookup" is editing in place on Look up.
+    A saved Buy/Sell can only be changed by an admin; everyone else sees it read-only."""
     ss = st.session_state
     ensure_loaded(buy)
     ver = ss.ver
@@ -508,16 +537,31 @@ def page_entry(u, buy: bool):
         st.success(flash)
 
     rec = db.fetchone("SELECT * FROM buy_sells WHERE id=%s", (ss.bs_id,)) if ss.bs_id else None
+    if where == "lookup" and not rec:
+        st.info("That Buy/Sell isn't saved any more. Someone may have deleted it.")
+        st.button("← Back to the list", on_click=close_lookup_edit)
+        return
+    ro = bool(rec) and not is_admin(u)  # read-only: a saved Buy/Sell, and not an admin
+
     h1, h2, h3 = st.columns([3, 1, 1])
     if rec:
-        h1.markdown(f"### PO {esc(rec['po'])}")
+        h1.markdown(f"### {'Editing ' if where == 'lookup' else ''}PO {esc(rec['po'])}")
         h1.markdown(f'<span class="small">Last saved by {esc(user_label(rec.get("updated_by")))} · {fmt_d(rec.get("updated_at"))}</span>',
                     unsafe_allow_html=True)
-        h3.button("Start a copy", on_click=go, args=("Buy / Sell",), kwargs={"copy_from": ss.bs_id},
-                  help="Same lines and terms in a new Buy/Sell with a blank PO")
     else:
         h1.markdown("### New Buy/Sell")
-    h2.button("New Buy/Sell", on_click=go, args=("Buy / Sell",), kwargs={"new": True})
+    if where == "lookup":
+        h3.button("← Back to the list", on_click=close_lookup_edit, key=f"back_{ver}")
+    else:
+        h2.button("New Buy/Sell", on_click=go, args=("Buy / Sell",), kwargs={"new": True})
+        if rec:
+            h3.button("Start a copy", on_click=go, args=("Buy / Sell",), kwargs={"copy_from": ss.bs_id},
+                      help="Same lines and terms in a new Buy/Sell with a blank PO")
+    if ro:
+        st.info("View only. Only admins can change a saved Buy/Sell. You can still download it, email it, "
+                "or use Start a copy for a new one.")
+    elif rec and where == "lookup":
+        st.caption("Change anything below, including the TGFC PO (for example TBD-1 to the real PO), then press Save changes.")
     if not buy:
         st.markdown('<div class="lock">🔒 Sale side only. Vendor, cost, profit and margin are hidden for your account.</div>',
                     unsafe_allow_html=True)
@@ -526,16 +570,16 @@ def page_entry(u, buy: bool):
     # PURCHASE
     st.markdown('<div class="sec">Purchase</div>', unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    v["po"] = c1.text_input("TGFC PO", value=txt(L["po"]), key=f"po_{ver}",
+    v["po"] = c1.text_input("TGFC PO", value=txt(L["po"]), key=f"po_{ver}", disabled=ro,
                             help="No PO yet? Type TBD. It saves as TBD-1, TBD-2 and so on, so each one stays separate.")
-    v["order_date"] = c2.date_input("Order date", value=to_date(L["order_date"]), format="MM/DD/YYYY", key=f"od_{ver}")
-    v["pu_date"] = c3.date_input("P/U date", value=to_date(L["pu_date"]), format="MM/DD/YYYY", key=f"pud_{ver}")
+    v["order_date"] = c2.date_input("Order date", value=to_date(L["order_date"]), format="MM/DD/YYYY", key=f"od_{ver}", disabled=ro)
+    v["pu_date"] = c3.date_input("P/U date", value=to_date(L["pu_date"]), format="MM/DD/YYYY", key=f"pud_{ver}", disabled=ro)
     if buy:
         c1, c2, c3 = st.columns(3)
-        v["vendor"] = c1.text_input("Vendor", value=txt(L["vendor"]), key=f"ven_{ver}")
-        v["contact"] = c2.text_input("Contact info", value=txt(L["contact"]), key=f"con_{ver}")
-        v["release_no"] = c3.text_input("Release #", value=txt(L["release_no"]), key=f"rel_{ver}")
-        v["pu_location"] = st.text_input("P/U location", value=txt(L["pu_location"]), key=f"pul_{ver}")
+        v["vendor"] = c1.text_input("Vendor", value=txt(L["vendor"]), key=f"ven_{ver}", disabled=ro)
+        v["contact"] = c2.text_input("Contact info", value=txt(L["contact"]), key=f"con_{ver}", disabled=ro)
+        v["release_no"] = c3.text_input("Release #", value=txt(L["release_no"]), key=f"rel_{ver}", disabled=ro)
+        v["pu_location"] = st.text_input("P/U location", value=txt(L["pu_location"]), key=f"pul_{ver}", disabled=ro)
 
     # LINES
     st.markdown('<div class="sec">Items</div>', unsafe_allow_html=True)
@@ -548,39 +592,41 @@ def page_entry(u, buy: bool):
         "cost": st.column_config.NumberColumn("Cost ($/lb)", min_value=0, step=0.0001, format="$%.4f"),
         "sale_price": st.column_config.NumberColumn("Sale price ($/lb)", min_value=0, step=0.0001, format="$%.4f"),
     }
-    edited = st.data_editor(ss[f"lines_src_{ver}"], key=f"lines_{ver}", num_rows="dynamic", hide_index=True,
-                            column_config=cfg, width="stretch")
+    edited = st.data_editor(ss[f"lines_src_{ver}"], key=f"lines_{ver}", num_rows="fixed" if ro else "dynamic",
+                            hide_index=True, column_config=cfg, width="stretch", disabled=ro)
     lines = edited_lines(edited)
 
     # SALE
     st.markdown('<div class="sec">Sale</div>', unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    v["customer"] = c1.text_input("Customer", value=txt(L["customer"]), key=f"cus_{ver}")
-    v["del_po"] = c2.text_input("DEL PO", value=txt(L["del_po"]), key=f"dpo_{ver}")
-    v["delivery_date"] = c3.date_input("Delivery date", value=to_date(L["delivery_date"]), format="MM/DD/YYYY", key=f"dd_{ver}")
-    v["del_location"] = st.text_input("DEL location", value=txt(L["del_location"]), key=f"dl_{ver}")
+    v["customer"] = c1.text_input("Customer", value=txt(L["customer"]), key=f"cus_{ver}", disabled=ro)
+    v["del_po"] = c2.text_input("DEL PO", value=txt(L["del_po"]), key=f"dpo_{ver}", disabled=ro)
+    v["delivery_date"] = c3.date_input("Delivery date", value=to_date(L["delivery_date"]), format="MM/DD/YYYY",
+                                       key=f"dd_{ver}", disabled=ro)
+    v["del_location"] = st.text_input("DEL location", value=txt(L["del_location"]), key=f"dl_{ver}", disabled=ro)
 
     # ALLOWANCES / COSTS / PROFIT inputs
     st.markdown('<div class="sec">Allowances, costs and split</div>', unsafe_allow_html=True)
     cols = st.columns(6 if buy else 3)
     v["pp_discount_pct"] = cols[0].number_input("PP discount %", value=opt_num(L["pp_discount_pct"]), min_value=0.0,
-                                                step=0.25, format="%.2f", key=f"pp_{ver}", help="Type 1 for 1%")
+                                                step=0.25, format="%.2f", key=f"pp_{ver}", help="Type 1 for 1%", disabled=ro)
     v["program_fee"] = cols[1].number_input("Program fee ($/lb)", value=opt_num(L["program_fee"]), min_value=0.0,
-                                            step=0.0025, format="%.4f", key=f"pf_{ver}")
+                                            step=0.0025, format="%.4f", key=f"pf_{ver}", disabled=ro)
     v["pua"] = cols[2].number_input("PUA ($/lb)", value=opt_num(L["pua"]), min_value=0.0, step=0.0025,
-                                    format="%.4f", key=f"pua_{ver}")
+                                    format="%.4f", key=f"pua_{ver}", disabled=ro)
     if buy:
         v["freight"] = cols[3].number_input("Freight $", value=opt_num(L["freight"]), min_value=0.0, step=50.0,
-                                            format="%.2f", key=f"frt_{ver}")
+                                            format="%.2f", key=f"frt_{ver}", disabled=ro)
         v["other_exp"] = cols[4].number_input("Other exp $", value=opt_num(L["other_exp"]), step=10.0,
-                                              format="%.2f", key=f"oth_{ver}")
+                                              format="%.2f", key=f"oth_{ver}", disabled=ro)
         v["commissions"] = cols[5].number_input("Commissions $", value=opt_num(L["commissions"]), step=10.0,
-                                                format="%.2f", key=f"com_{ver}")
+                                                format="%.2f", key=f"com_{ver}", disabled=ro)
         c1, _ = st.columns([1, 5])
         v["split_pct"] = c1.number_input("Split % (partner)", value=opt_num(L["split_pct"]), min_value=0.0,
-                                         max_value=100.0, step=5.0, format="%.2f", key=f"spl_{ver}", help="Type 50 for 50%")
+                                         max_value=100.0, step=5.0, format="%.2f", key=f"spl_{ver}",
+                                         help="Type 50 for 50%", disabled=ro)
 
-    v["notes"] = st.text_area("Notes", value=txt(L["notes"]), key=f"notes_{ver}", height=80)
+    v["notes"] = st.text_area("Notes", value=txt(L["notes"]), key=f"notes_{ver}", height=80, disabled=ro)
 
     # LIVE TOTALS
     t = calc.totals(v, lines)
@@ -609,9 +655,9 @@ def page_entry(u, buy: bool):
                        "Lines added by sale-side people come in without a cost.")
 
     # ACTIONS
-    st.markdown('<div class="sec">Save and send</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec">' + ("Send" if ro else "Save and send") + '</div>', unsafe_allow_html=True)
     a1, a2, a3 = st.columns([1, 1.2, 2.4])
-    if a1.button("💾 Save", type="primary"):
+    if not ro and a1.button("💾 Save changes" if rec else "💾 Save", type="primary", key=f"save_{ver}"):
         ok, msg = save(u, buy, v, lines)
         if ok:
             ss.flash = msg
@@ -622,7 +668,7 @@ def page_entry(u, buy: bool):
     a2.download_button("⬇ Download Excel", data=export_xlsx.build(v, lines, full=buy),
                        file_name=f"Buy Sell {po_name}{'' if buy else ' (sale side)'}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       help="The branded TGFC sheet, filled in" + ("" if buy else ". Sale side only."))
+                       help="The branded TGFC sheet, filled in" + ("" if buy else ". Sale side only."), key=f"xlsx_{ver}")
 
     with a3:
         people = db.fetchall("SELECT id, name, email FROM users WHERE active=%s AND id<>%s ORDER BY name", (True, u["id"]))
@@ -639,14 +685,31 @@ def page_entry(u, buy: bool):
                         "Sale side only" + (" (someone picked doesn't have buy-side access)." if buy else ".")) +
                        " Attach the Excel you downloaded.")
 
-    if rec and u["role"] == "admin":
+    if rec and is_admin(u):
         with st.expander("Delete this Buy/Sell"):
             sure = st.checkbox(f"Yes, delete PO {rec['po']} and its lines", key=f"del_ok_{ver}")
-            if st.button("Delete", disabled=not sure, key=f"del_{ver}"):
-                db.run("DELETE FROM buy_sells WHERE id=%s", (rec["id"],))
-                go("Look up", new=True)
-                ss.flash = f"Deleted PO {rec['po']}."
-                st.rerun()
+            st.button("Delete", disabled=not sure, key=f"del_{ver}", on_click=delete_buy_sell, args=(u, rec["id"], rec["po"]))
+
+
+def delete_buy_sell(u, bs_id, po):
+    if not is_admin(u):
+        return
+    db.run("DELETE FROM buy_sells WHERE id=%s", (bs_id,))
+    close_lookup_edit()
+    go("Look up", new=True)
+    st.session_state.flash = f"Deleted PO {po}."
+
+
+def open_lookup_edit(bs_id):
+    """Edit a saved Buy/Sell right on the Look up screen (admins only)."""
+    ss = st.session_state
+    ss.bs_id = bs_id
+    ss.ver = ss.get("ver", 0) + 1
+    ss.lookup_edit = bs_id
+
+
+def close_lookup_edit():
+    st.session_state.lookup_edit = None
 
 
 _names_cache: dict = {}
@@ -662,7 +725,15 @@ def user_label(uid) -> str:
 
 
 def page_lookup(u, buy: bool):
-    flash = st.session_state.pop("flash", None)
+    ss = st.session_state
+    if ss.get("lookup_edit") and is_admin(u):
+        # editing one Buy/Sell in place; the list comes back with "Back to the list"
+        if ss.get("bs_id") != ss.lookup_edit:
+            open_lookup_edit(ss.lookup_edit)
+        editor(u, buy, where="lookup")
+        return
+    ss.lookup_edit = None
+    flash = ss.pop("flash", None)
     if flash:
         st.success(flash)
     st.subheader("Look up a Buy/Sell")
@@ -689,7 +760,9 @@ def page_lookup(u, buy: bool):
                         "TGFC profit": round(t["tgfc"], 2), "Margin %": round(t["margin"] * 100, 2)})
         rows.append(row)
     df = pd.DataFrame(rows)
-    st.dataframe(df, hide_index=True, width="stretch", column_config={
+    st.caption("Click a row to pick it." + (" Then press Edit to change it here." if is_admin(u) else ""))
+    event = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+                         key=f"lookup_tbl_{q.strip().lower()}", column_config={
         "Pounds": st.column_config.NumberColumn(format="%,d"),
         "Sale $": st.column_config.NumberColumn(format="$%,.2f"),
         "Total rev $": st.column_config.NumberColumn(format="$%,.2f"),
@@ -697,10 +770,23 @@ def page_lookup(u, buy: bool):
         "TGFC profit": st.column_config.NumberColumn(format="$%,.2f"),
         "Margin %": st.column_config.NumberColumn(format="%.2f%%"),
     })
-    ids = {f"PO {r['po']}" + (f" · {txt(r.get('customer'))}" if r.get("customer") else ""): r["id"] for r in recs}
-    c1, c2 = st.columns([3, 1])
-    choice = c1.selectbox("Open", list(ids), label_visibility="collapsed")
-    c2.button("Open", type="primary", on_click=go, args=("Buy / Sell",), kwargs={"bs_id": ids[choice]})
+    picked = [i for i in (event.selection.rows if event else []) if 0 <= i < len(recs)]
+    labels = [f"PO {r['po']}" + (f" · {txt(r.get('customer'))}" if r.get("customer") else "") for r in recs]
+    if is_admin(u):
+        c1, c2, c3 = st.columns([3, 1, 1])
+    else:
+        c1, c2 = st.columns([3, 1])
+    idx = c1.selectbox("Buy/Sell", range(len(recs)), index=picked[0] if picked else 0, format_func=lambda i: labels[i],
+                       label_visibility="collapsed")
+    chosen = recs[idx]["id"]
+    if is_admin(u):
+        c2.button("✏ Edit", type="primary", on_click=open_lookup_edit, args=(chosen,), key="lookup_edit_btn",
+                  help="Change this Buy/Sell right here, including its PO")
+        c3.button("Open", on_click=go, args=("Buy / Sell",), kwargs={"bs_id": chosen}, key="lookup_open_btn",
+                  help="Open it on the Buy / Sell page")
+    else:
+        c2.button("Open", type="primary", on_click=go, args=("Buy / Sell",), kwargs={"bs_id": chosen}, key="lookup_open_btn")
+        st.caption("Only admins can change a saved Buy/Sell. You can open it to view, download or email it.")
 
 
 def set_access(uid: int, me: int):
@@ -774,6 +860,8 @@ def main():
             st.rerun()
         st.caption("Third Generation Food Company")
 
+    if page != "Look up":
+        ss.lookup_edit = None  # leaving Look up closes an in-place edit
     if page == "Buy / Sell":
         page_entry(u, buy)
     elif page == "Look up":
