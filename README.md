@@ -21,7 +21,16 @@ Each person has a **Buy side** switch on the **Team** page (only admins see that
 | Excel download | full sheet with formulas | sale-side copy, buy side shows "—" |
 | Email | includes cost and profit only if every recipient has buy side | sale side only |
 
-Hidden figures never reach a sale-side person's screen, Excel or email. A sale-side person can still save sale-side changes; that never changes a cost, vendor or profit field. Lines they add come in with no cost, and the app warns buy-side people until a cost is filled in.
+Hidden figures never reach a sale-side person's screen, Excel or email. Lines a sale-side person adds to a new Buy/Sell come in with no cost, and the app warns buy-side people until a cost is filled in.
+
+## Changing a saved Buy/Sell
+
+Only admins (the Freight Desk's admin role) can change a Buy/Sell once it's saved. Anyone can still start a new one.
+
+- **Look up**: click a row (or pick it from the list), then **✏ Edit** to change it right there, PO included: for example TBD-1 to the real PO. **Save changes** keeps the change; **Back to the list** leaves without saving. Admins also have **Open** to work on it on the Buy / Sell page.
+- Everyone else can open a saved Buy/Sell to view it, download the Excel or email it, but not change it. The app checks this when saving too, not just on screen.
+- A new PO is checked like any save: if another Buy/Sell already has it, nothing is saved and the message names that one.
+- If someone else saved the same Buy/Sell after you opened it, your save is refused so their change isn't overwritten. Open it again and redo yours.
 
 ## POs not set yet
 
