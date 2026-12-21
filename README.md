@@ -23,6 +23,10 @@ Each person has a **Buy side** switch on the **Team** page (only admins see that
 
 Hidden figures never reach a sale-side person's screen, Excel or email. A sale-side person can still save sale-side changes; that never changes a cost, vendor or profit field. Lines they add come in with no cost, and the app warns buy-side people until a cost is filled in.
 
+## POs not set yet
+
+Type **TBD** as the TGFC PO when the real one isn't known. Each one saves under its own draft PO (TBD-1, TBD-2, ...) so several can be saved at once; change it to the real PO later. If a PO is already in use, the message names the Buy/Sell that has it.
+
 ## Files
 
 - `app.py` — the app
