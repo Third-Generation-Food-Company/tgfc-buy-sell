@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import urllib.parse
 from datetime import date, datetime, timezone
 
@@ -77,6 +78,10 @@ SALE_FIELDS = ["po", "order_date", "pu_date", "customer", "del_po", "delivery_da
                "pp_discount_pct", "program_fee", "pua", "notes"]
 DATE_FIELDS = {"order_date", "pu_date", "delivery_date"}
 NUM_FIELDS = {"pp_discount_pct", "program_fee", "pua", "freight", "other_exp", "commissions", "split_pct"}
+# A PO typed as one of these means "not set yet". Each such Buy/Sell saves under its own
+# numbered draft PO (TBD-1, TBD-2, ...) so several can be saved at once.
+PLACEHOLDER_POS = {"tbd"}
+DRAFT_PREFIX = "TBD-"
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -353,9 +358,14 @@ def save(u, buy: bool, vals: dict, lines: list[dict]):
     po = txt(vals.get("po"))
     if not po:
         return False, "Type the TGFC PO first. Every Buy/Sell is saved by its PO."
-    clash = db.fetchone("SELECT id FROM buy_sells WHERE po=%s", (po,))
+    current = db.fetchone("SELECT po FROM buy_sells WHERE id=%s", (ss.bs_id,)) if ss.bs_id else None
+    # "TBD" gets its own numbered draft PO, unless this Buy/Sell is already saved under exactly that PO
+    use_draft = is_placeholder_po(po) and not (current and current["po"] == po)
+    if use_draft:
+        po = next_draft_po()
+    clash = db.fetchone("SELECT * FROM buy_sells WHERE po=%s", (po,))
     if clash and clash["id"] != ss.bs_id:
-        return False, f"PO {po} is already saved. Open it from Look up to change it."
+        return False, clash_message(po, clash, buy)
 
     fields = SALE_FIELDS + (BUY_FIELDS if buy else [])
     clean = {}
@@ -369,15 +379,23 @@ def save(u, buy: bool, vals: dict, lines: list[dict]):
             clean[f] = txt(v)
     clean["po"] = po
 
-    if ss.bs_id:
-        sets = ", ".join(f"{f}=%s" for f in clean) + ", updated_by=%s, updated_at=%s"
-        db.run(f"UPDATE buy_sells SET {sets} WHERE id=%s", tuple(clean.values()) + (u["id"], db.now(), ss.bs_id))
-        bs_id = ss.bs_id
-    else:
-        cols = list(clean) + ["created_by", "updated_by"]
-        ph = ", ".join(["%s"] * len(cols))
-        bs_id = db.run(f"INSERT INTO buy_sells ({', '.join(cols)}) VALUES ({ph}) RETURNING id",
-                       tuple(clean.values()) + (u["id"], u["id"]))
+    for attempt in range(3):
+        try:
+            if ss.bs_id:
+                sets = ", ".join(f"{f}=%s" for f in clean) + ", updated_by=%s, updated_at=%s"
+                db.run(f"UPDATE buy_sells SET {sets} WHERE id=%s", tuple(clean.values()) + (u["id"], db.now(), ss.bs_id))
+                bs_id = ss.bs_id
+            else:
+                cols = list(clean) + ["created_by", "updated_by"]
+                ph = ", ".join(["%s"] * len(cols))
+                bs_id = db.run(f"INSERT INTO buy_sells ({', '.join(cols)}) VALUES ({ph}) RETURNING id",
+                               tuple(clean.values()) + (u["id"], u["id"]))
+            break
+        except Exception:
+            # Two people saving a TBD at the same moment can pick the same draft number: take the next one
+            if not use_draft or attempt == 2:
+                raise
+            po = clean["po"] = next_draft_po()
 
     keep = [ln for ln in lines if calc.line_has_data(ln)]
     if buy:
@@ -405,7 +423,38 @@ def save(u, buy: bool, vals: dict, lines: list[dict]):
 
     ss.bs_id = bs_id
     ss.ver += 1  # reload from the database so the screen shows exactly what was saved
+    if use_draft:
+        return True, f"Saved as PO {po}. Change it to the real TGFC PO once you have it."
     return True, f"Saved PO {po}."
+
+
+def is_placeholder_po(po) -> bool:
+    return txt(po).lower() in PLACEHOLDER_POS
+
+
+def next_draft_po() -> str:
+    """The next free draft PO: TBD-1, TBD-2, ..."""
+    taken = [r["po"] for r in db.fetchall("SELECT po FROM buy_sells WHERE po LIKE %s", (DRAFT_PREFIX + "%",))]
+    nums = [int(m.group(1)) for p in taken if (m := re.fullmatch(re.escape(DRAFT_PREFIX) + r"(\d+)", p))]
+    return f"{DRAFT_PREFIX}{max(nums, default=0) + 1}"
+
+
+def clash_message(po: str, rec: dict, buy: bool) -> str:
+    """Says which saved Buy/Sell already has this PO. The vendor is named only to buy-side people."""
+    msg = f"PO {po} is already saved"
+    customer = txt(rec.get("customer"))
+    if customer:
+        msg += f" for {customer}"
+    vendor = txt(rec.get("vendor"))
+    if buy and vendor:
+        msg += f" (vendor {vendor})"
+    if rec.get("delivery_date"):
+        msg += f", delivering {fmt_d(rec.get('delivery_date'))}"
+    who = user_label(rec.get("created_by"))
+    when = fmt_d(rec.get("created_at"))
+    if who != "—" or when:
+        msg += ", saved" + (f" by {who}" if who != "—" else "") + (f" on {when}" if when else "")
+    return msg + ". Use a different PO for this order, or open that one from Look up."
 
 
 # ----------------------------------------------------------------------------- email
@@ -477,7 +526,8 @@ def page_entry(u, buy: bool):
     # PURCHASE
     st.markdown('<div class="sec">Purchase</div>', unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    v["po"] = c1.text_input("TGFC PO", value=txt(L["po"]), key=f"po_{ver}")
+    v["po"] = c1.text_input("TGFC PO", value=txt(L["po"]), key=f"po_{ver}",
+                            help="No PO yet? Type TBD. It saves as TBD-1, TBD-2 and so on, so each one stays separate.")
     v["order_date"] = c2.date_input("Order date", value=to_date(L["order_date"]), format="MM/DD/YYYY", key=f"od_{ver}")
     v["pu_date"] = c3.date_input("P/U date", value=to_date(L["pu_date"]), format="MM/DD/YYYY", key=f"pud_{ver}")
     if buy:
